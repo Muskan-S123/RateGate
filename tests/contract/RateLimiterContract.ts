@@ -64,6 +64,6 @@ export function RateLimiterContract(factory: LimiterFactory) {
  
             });
         }
-
+        
     });
 }

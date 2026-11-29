@@ -8,7 +8,8 @@ const FIXED_WINDOW_SCRIPT=readFileSync(
 export class RedisFixedWindow implements RateLimiter{
     constructor(
         private max:number,
-        private windowsMs:number
+        private windowsMs:number,
+        private client:typeof redis=redis
 
     ){
         if (!Number.isInteger(this.max) || this.max <= 0) {
@@ -21,8 +22,8 @@ export class RedisFixedWindow implements RateLimiter{
     }
     async check(key:string): Promise<RateLimiterResult>{
         
-        const rediskey=`rate:fixed:${key}`;
-        const result=await redis.eval(FIXED_WINDOW_SCRIPT,{
+        const rediskey = `rate:fixed:${key}`;
+        const result=await this.client.eval(FIXED_WINDOW_SCRIPT,{
             keys:[rediskey],
             arguments:[
                 String(this.max),

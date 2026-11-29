@@ -1,7 +1,10 @@
+import { randomUUID } from "node:crypto";
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import redis from "../../src/config/client.js";
 import { connectRedis } from "../../src/config/client.js";
 import { RedisFixedWindow } from "../../src/limiters/redis/RedisFixedWindow.js";
+const uniqueKey = () => randomUUID();
+
 
 describe("RedisFixedWindow", () => {
     const limiter = new RedisFixedWindow(2, 60000);
@@ -102,5 +105,64 @@ describe("RedisFixedWindow", () => {
         expect(allowed).toHaveLength(5);
         expect(rejected).toHaveLength(5);
     });
-});
+    it("separate objects should share the same redis quota", async () => {
+        const limiterA = new RedisFixedWindow(2, 60000);
+        const limiterB = new RedisFixedWindow(2, 60000);
+        const key = "multi-instance-user";
+        await redis.del(`rate:fixed:${key}`);
+        try {
+            const first = await limiterA.check(key); //multi instance test
+            const second = await limiterB.check(key);
+            const third = await limiterA.check(key);
+            expect(first.allowed).toBe(true);
+            expect(second.allowed).toBe(true);
+            expect(third.allowed).toBe(false);
 
+        } finally {
+            await redis.del(`rate:fixed:${key}`);
+        }
+
+    });
+    it("sets an expiry time for redis key", async () => {
+        const ttlLimiter = new RedisFixedWindow(2, 60000);
+        const key = "ttl-test-user";
+        await redis.del(`rate:fixed:${key}`);
+        try {
+            await ttlLimiter.check(key);
+            const ttl = await redis.pTTL(`rate:fixed:${key}`);
+            expect(ttl).toBeGreaterThan(0);
+            expect(ttl).toBeLessThanOrEqual(60000);
+
+        } finally {
+            await redis.del("rate:fixed:test-user");
+        }
+
+    });
+    it("shares across independent redis connections", async () => {
+        const clientA = redis.duplicate({socket:{reconnectStrategy:false}});
+        const clientB = redis.duplicate({socket:{reconnectStrategy:false}});
+        try {
+            await Promise.all([clientA.connect(), clientB.connect()]);
+            const key=uniqueKey();
+            const limiterA = new RedisFixedWindow(2, 60000, clientA);
+            const limiterB = new RedisFixedWindow(2, 60000, clientB);
+            const results = await Promise.all([
+                limiterA.check(key),
+                limiterB.check(key),
+                limiterA.check(key),
+                limiterB.check(key),
+                limiterA.check(key),
+                limiterB.check(key)
+            ]);
+
+            expect(results.filter(r => r.allowed)).toHaveLength(2);
+            expect(results.filter(r => !r.allowed)).toHaveLength(4);
+
+        } finally {
+            if (clientA.isOpen) await clientA.quit();
+            if (clientB.isOpen) await clientB.quit();
+        }
+
+    });
+});
+    
