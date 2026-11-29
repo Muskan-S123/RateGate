@@ -141,9 +141,10 @@ describe("RedisFixedWindow", () => {
     it("shares across independent redis connections", async () => {
         const clientA = redis.duplicate({socket:{reconnectStrategy:false}});
         const clientB = redis.duplicate({socket:{reconnectStrategy:false}});
+        const key=uniqueKey();
         try {
             await Promise.all([clientA.connect(), clientB.connect()]);
-            const key=uniqueKey();
+            
             const limiterA = new RedisFixedWindow(2, 60000, clientA);
             const limiterB = new RedisFixedWindow(2, 60000, clientB);
             const results = await Promise.all([

@@ -10,7 +10,8 @@ const SLIDING_WINDOW_SCRIPT = readFileSync(
 export class RedisSlidingWindow implements RateLimiter {
     constructor(
         private limit: number,
-        private windowMs: number
+        private windowMs: number,
+        private client:typeof redis=redis
 
     ) {
         if (!Number.isInteger(this.limit) || this.limit <= 0) {
@@ -24,7 +25,7 @@ export class RedisSlidingWindow implements RateLimiter {
     async check(key: string): Promise<RateLimiterResult> {
         const rediskey = `rate:sliding:${key}`;
 
-        const result = await redis.eval(SLIDING_WINDOW_SCRIPT, {
+        const result = await this.client.eval(SLIDING_WINDOW_SCRIPT, {
             keys: [rediskey],
             arguments: [
                 String(this.limit),

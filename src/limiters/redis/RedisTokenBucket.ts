@@ -10,12 +10,13 @@ const TOKEN_BUCKET_SCRIPT=readFileSync(
 export class RedisTokenBucket implements RateLimiter{
     constructor(
         private capacity:number,
-        private refilllrate:number
+        private refilllrate:number,
+        private client:typeof redis=redis
 
     ){}
     async check(key: string): Promise<RateLimiterResult> {  
         const rediskey=`rate:token:${key}`;
-        const result=await redis.eval(TOKEN_BUCKET_SCRIPT, { //execute 
+        const result=await this.client.eval(TOKEN_BUCKET_SCRIPT, { //execute 
             keys:[rediskey],
             arguments:[
                 String(this.capacity),

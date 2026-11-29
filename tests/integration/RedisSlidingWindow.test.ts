@@ -1,7 +1,8 @@
-
+import { randomUUID } from "node:crypto";
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import redis, { connectRedis } from "../../src/config/client.js";
 import { RedisSlidingWindow } from "../../src/limiters/redis/RedisSlidingWindow.js";
+const uniqueKey = () => randomUUID();
 
 describe("RedisSlidingWindow", () => {
     const limiter = new RedisSlidingWindow(3, 60_000);
@@ -13,11 +14,16 @@ describe("RedisSlidingWindow", () => {
         "sliding-user-4",
         "sliding-weighted",
         "sliding-expired",
-        "sliding-concurrent"
+        "sliding-concurrent",
+        "sliding-retry"
     ];
 
     beforeAll(async () => {
         await connectRedis();
+        await redis.del(
+            testKeys.map(key => `rate:sliding:${key}`)
+        );
+
     });
 
     afterAll(async () => {
@@ -181,5 +187,50 @@ describe("RedisSlidingWindow", () => {
 
         expect(allowed.length).toBe(3);
         expect(rejected.length).toBe(7);
+    });
+    it("shares across independent redis connection", async () => {
+        const clientA = redis.duplicate({ socket: { reconnectStrategy: false } });
+        const clientB = redis.duplicate({ socket: { reconnectStrategy: false } });
+        const key = uniqueKey();
+        try {
+            await Promise.all([clientA.connect(), clientB.connect()]);
+            const limiterA = new RedisSlidingWindow(2, 60000, clientA);
+            const limiterB = new RedisSlidingWindow(2, 60000, clientB);
+            const results = await Promise.all([
+                limiterA.check(key),
+                limiterB.check(key),
+                limiterA.check(key),
+                limiterB.check(key),
+                limiterA.check(key),
+                limiterB.check(key)
+            ]);
+            expect(results.filter(r => r.allowed)).toHaveLength(2);
+            expect(results.filter(r => !r.allowed)).toHaveLength(4);
+
+        } finally {
+            await redis.del(`rate:sliding:${key}`);
+            if (clientA.isOpen) await clientA.quit();
+            if (clientB.isOpen) await clientB.quit();
+        }
+
+    });
+    it("sets an expiry for redis key", async () => {
+        const windowMs = 60000;
+        const bucket = new RedisSlidingWindow(3, windowMs);
+        const key = "sliding-ttl-test";
+        const redisKey = `rate:sliding:${key}`;
+        try {
+            await redis.del(redisKey);
+
+            await bucket.check(key);
+
+            const ttl = await redis.pTTL(redisKey);
+
+            expect(ttl).toBeGreaterThan(0);
+            expect(ttl).toBeLessThanOrEqual(windowMs * 2);
+        } finally {
+            await redis.del(redisKey);
+        }
+
     });
 });
