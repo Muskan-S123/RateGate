@@ -1,179 +1,361 @@
 # RateGate
 
-**A distributed rate-limiting system built with TypeScript, Redis, Fastify and Docker.**
+**A distributed rate limiter built with TypeScript, Redis, Fastify and Docker.**
 
-RateGate provides multiple rate-limiting algorithms through a common interface. It supports in-memory and Redis-backed implementations, with Redis enabling rate-limit state to be shared across multiple API instances.
+RateGate is a rate-limiting system that controls how many requests a client can make within a given period. It supports three algorithms, with both in-memory and Redis-backed implementations.
+
+The project explores how rate limiting works in a distributed environment, where multiple API instances need to share request limits without allowing clients to bypass them.
 
 ## Features
 
-- Three rate-limiting algorithms:
-  - Fixed Window
-  - Sliding Window Counter
-  - Token Bucket
-- Six implementations: three in-memory and three Redis-backed
-- Atomic Redis operations using Lua scripts
+- Three algorithms: Fixed Window, Sliding Window Counter and Token Bucket
+- In-memory and Redis-backed implementations
 - Common asynchronous `RateLimiter` interface
-- Fastify middleware integration
-- Custom client identification through `keyFn`
-- Configurable failure policies (`open` and `closed`)
-- Configurable timeout for limiter operations
-- Docker Compose deployment with multiple API instances
-- Nginx reverse proxy and load balancing
+- Atomic Redis operations using Lua scripts
+- Fastify plugin for request-level rate limiting
+- Configurable client identification
+- Configurable failure policies and timeout handling
+- Multiple API instances behind an Nginx reverse proxy
 - Unit, integration and contract tests
+- Performance testing using Autocannon
 
-## Architecture
+## How RateGate Works
+
+RateGate sits between the incoming request and the application route.
+
+When a client sends a request, the following happens:
+
+1. Nginx receives the request and forwards it to one of the API instances.
+2. The RateGate Fastify plugin intercepts the request before it reaches the route.
+3. It identifies the client using its IP address (or a custom key function).
+4. The selected rate limiter checks whether the client has exceeded the configured limit.
+5. If allowed, the request continues to the application route. Otherwise, RateGate returns `429 Too Many Requests`.
+
+### Request Flow
 
 ```mermaid
 flowchart TD
-    A[Client] --> B[Nginx Reverse Proxy]
-    B --> C[Fastify API Instance 1]
-    B --> D[Fastify API Instance 2]
-    C --> E[RateGate Fastify Plugin]
-    D --> E
-    E --> F[Rate Limiter]
-    F --> G[Redis]
-    F --> H[In-Memory Store]
+    A[Client Request] --> B[Nginx]
+    B --> C[Fastify API Instance]
+    C --> D[RateGate Plugin]
+    D --> E[Identify Client]
+    E --> F[RateLimiter Interface]
+    F --> G{Selected Implementation}
+    G --> H[In-memory Limiter]
+    G --> I[Redis Limiter]
+    I --> J[Lua Script]
+    H --> K{Request Allowed?}
+    J --> K
+    K -->|Yes| L[Application Route]
+    K -->|No| M[429 Too Many Requests]
+    L --> N[HTTP Response]
 ```
 
-Redis-backed implementations share rate-limit state across API instances. In-memory implementations maintain state within an individual process.
-
-## Tech Stack
-
-| Technology | Purpose |
-|---|---|
-| TypeScript | Application development |
-| Node.js | Runtime |
-| Fastify | HTTP server and middleware integration |
-| Redis | Shared rate-limit storage |
-| Lua | Atomic Redis operations |
-| Docker | Containerization |
-| Docker Compose | Multi-container setup |
-| Nginx | Reverse proxy and load balancing |
-| Vitest | Testing |
-| Autocannon | HTTP load testing |
 
 ## Rate-Limiting Algorithms
 
+RateGate implements three algorithms. Each handles request limits differently.
+
 ### 1. Fixed Window
 
-Allows a fixed number of requests within a defined time window.
+Divides time into fixed intervals and counts requests within each interval.
+
+**Example:** Limit = 5 requests per minute.
+- Requests 1–5 are allowed.
+- Request 6 is rejected.
+- The counter resets when the next minute begins.
+
+**Trade-off:** Simple and efficient, but clients can make bursts around window boundaries.
 
 ### 2. Sliding Window Counter
 
-Uses the previous and current window counts to estimate request activity and reduce boundary-related traffic bursts.
+Uses the current and previous window counts to estimate how many requests fall within the current rolling time window.
+
+**Example:** Limit = 10 requests per minute.
+- The previous window had 8 requests; the current window has 4.
+- The algorithm estimates the previous-window contribution based on how much of that window overlaps.
+- If the estimated count reaches 10, the next request is rejected.
+
+**Trade-off:** Smoother than Fixed Window without storing every request timestamp, but it is an approximation rather than an exact sliding log.
 
 ### 3. Token Bucket
 
-Maintains a bucket of tokens. Each request consumes a token, and tokens are replenished over time.
+Maintains a bucket of tokens. Requests consume tokens, and the bucket refills over time.
 
-### Implementations
+**Example:** Capacity = 5 tokens, refill rate = 1 token per second.
+- A client starts with 5 tokens.
+- Five requests can be made immediately.
+- After the tokens are exhausted, the client must wait for tokens to refill.
 
-| Algorithm | In-memory | Redis |
+**Trade-off:** Allows controlled bursts while maintaining a long-term rate, but requires token and refill-time state.
+
+### Choosing an Algorithm
+
+| Algorithm | Advantage | Trade-off |
 |---|---|---|
-| Fixed Window | Yes | Yes |
-| Sliding Window Counter | Yes | Yes |
-| Token Bucket | Yes | Yes |
+| Fixed Window | Simple, low storage overhead | Boundary bursts |
+| Sliding Window Counter | Smoother request distribution | Approximate count |
+| Token Bucket | Supports controlled bursts | More state and refill calculations |
 
-Redis implementations execute Lua scripts to perform rate-limit operations atomically.
+## Project Architecture
+
+All six implementations follow the same `RateLimiter` interface:
+
+```typescript
+export interface RateLimiter {
+    check(key: string): Promise<RateLimiterResult>;
+}
+```
+
+This means the Fastify plugin does not need to know which algorithm is being used. It only calls `check()` and handles the result.
+
+### Two Storage Approaches
+
+**In-memory**
+
+- Stores rate-limit state inside the API process.
+- Does not require Redis.
+- Each API instance maintains separate state.
+
+**Redis-backed**
+
+- Stores rate-limit state in Redis.
+- Allows multiple API instances to share the same limits.
+- Uses Lua scripts to execute related Redis operations atomically.
+
+### Why Redis?
+
+Imagine two API instances running behind Nginx.
+
+If each instance maintains its own in-memory request counter, a client could send requests to both instances and effectively get a higher limit.
+
+Redis solves this by providing shared rate-limit state. Both API instances check and update the same Redis-backed counters.
+
+In-memory implementations are still useful for simpler, single-process scenarios and for comparing different storage approaches.
+
+
+### Why Lua Scripts?
+
+Consider two requests arriving at almost exactly the same time.
+
+Without atomic execution, both could read the same counter value before either updates it. This can cause the configured limit to be exceeded.
+
+Lua scripts execute the required read, calculation and update operations as one atomic operation inside Redis.
+
+RateGate keeps these scripts separate from the TypeScript implementations:
+
+```text
+src/limiters/redis/scripts/
+├── FixedWindow.lua
+├── SlidingWindow.lua
+└── TokenBucket.lua
+```
+
+## Fastify Plugin
+
+RateGate integrates with Fastify through a plugin that intercepts requests using the `onRequest` hook.
+
+The plugin supports:
+
+| Option | Purpose | Default |
+|---|---|---|
+| `limiter` | Selects the rate limiter | Required |
+| `keyFn` | Determines the client key | `request.ip` |
+| `failurePolicy` | Controls behavior when the limiter fails | `closed` |
+| `timeoutMs` | Maximum wait for a limiter operation | `2000` |
+
+### Failure Handling
+
+A rate limiter should not leave incoming requests waiting indefinitely if Redis becomes unresponsive.
+
+RateGate uses a configurable timeout and two failure policies:
+
+- **Closed:** Reject the request with `503 Service Unavailable` if the limiter fails or times out.
+- **Open:** Allow the request to continue if the limiter fails or times out.
+
+When a client exceeds its rate limit, the plugin returns `429 Too Many Requests` with a `Retry-After` header.
 
 ## Project Structure
 
 ```text
 RateGate/
+│
 ├── src/
 │   ├── config/
 │   │   └── client.ts
+│   │
 │   ├── core/
 │   │   └── types.ts
+│   │
 │   ├── limiters/
 │   │   ├── memory/
 │   │   │   ├── FixedWindow.ts
 │   │   │   ├── SlidingWindow.ts
 │   │   │   └── TokenBucket.ts
+│   │   │
 │   │   └── redis/
 │   │       ├── RedisFixedWindow.ts
 │   │       ├── RedisSlidingWindow.ts
 │   │       ├── RedisTokenBucket.ts
 │   │       └── scripts/
+│   │           ├── FixedWindow.lua
+│   │           ├── SlidingWindow.lua
+│   │           └── TokenBucket.lua
+│   │
 │   ├── plugins/
 │   │   └── RateGatePlugin.ts
+│   │
 │   └── index.ts
+│
 ├── tests/
 │   ├── unit/
+│   │   ├── FixedWindow.test.ts
+│   │   ├── SlidingWindow.test.ts
+│   │   ├── TokenBucket.test.ts
+│   │   └── RateGatePlugin.test.ts
+│   │
 │   ├── integration/
+│   │   ├── RedisFixedWindow.test.ts
+│   │   ├── RedisSlidingWindow.test.ts
+│   │   └── RedisTokenBucket.test.ts
+│   │
 │   └── contract/
+│       ├── RateLimiterContract.ts
+│       ├── factories.ts
+│       └── limiters.contract.test.ts
+│
 ├── Dockerfile
 ├── compose.yaml
 ├── nginx.conf
 ├── BENCHMARKS.md
-└── README.md
+├── package.json
+├── package-lock.json
+├── tsconfig.json
+└── tsconfig.build.json
 ```
+
+### Directory Responsibilities
+
+| Directory / File | Responsibility |
+|---|---|
+| `src/core/` | Defines shared types and the `RateLimiter` contract |
+| `src/config/` | Creates and configures the Redis client |
+| `src/limiters/memory/` | Contains the three in-memory algorithms |
+| `src/limiters/redis/` | Contains the Redis-backed algorithms |
+| `src/limiters/redis/scripts/` | Contains the Lua scripts used for atomic Redis operations |
+| `src/plugins/` | Connects the rate limiter to Fastify requests |
+| `src/index.ts` | Creates the server, connects Redis and registers the plugin |
+| `tests/unit/` | Tests individual algorithms and plugin behavior |
+| `tests/integration/` | Tests Redis-backed implementations |
+| `tests/contract/` | Checks that implementations follow the same interface |
 
 ## Getting Started
 
 ### Prerequisites
 
+Install the following:
+
 - Node.js
 - npm
-- Redis
-- Docker and Docker Compose (for containerized deployment)
+- Redis (for local execution)
+- Docker and Docker Compose (for containerized execution)
 
-### 1. Clone the repository
+Verify your installations:
+
+```bash
+node --version
+npm --version
+redis-server --version
+docker --version
+docker compose version
+```
+
+### 1. Clone the Repository
 
 ```bash
 git clone https://github.com/Muskan-S123/RateGate.git
 cd RateGate
 ```
 
-### 2. Install dependencies
+### 2. Install Dependencies
 
 ```bash
 npm install
 ```
 
-### 3. Configure Redis
+### 3. Start Redis
 
-The default Redis URL is:
+RateGate uses Redis to store shared rate-limit state.
+
+For local development on Ubuntu or WSL, start the Redis service:
+
+```bash
+sudo service redis-server start
+```
+
+Check whether Redis is running:
+
+```bash
+redis-cli ping
+```
+
+Expected output:
+
+```text
+PONG
+```
+
+The default Redis connection URL is:
 
 ```text
 redis://localhost:6379
 ```
 
-You can override it using the `REDIS_URL` environment variable.
+You can override it by setting the `REDIS_URL` environment variable.
 
-### 4. Build the project
+### 4. Build the Project
 
 ```bash
 npm run build
 ```
 
-### 5. Run the tests
-
-```bash
-npm test
-```
-
-### 6. Start the application
-
-Ensure Redis is running, then execute:
+### 5. Start the Application
 
 ```bash
 npm start
 ```
 
-The API listens on port `3000`.
+The server listens on:
 
-## Docker Deployment
+```text
+http://localhost:3000
+```
 
-RateGate includes a Docker Compose setup with Redis, Fastify API instances and Nginx.
+Test it:
 
-Start the services with two API instances:
+```bash
+curl http://localhost:3000
+```
+
+The example server uses Redis Fixed Window with a limit of 2 requests per client per 60 seconds.
+
+## Running with Docker Compose
+
+You can run the complete distributed setup without manually starting Redis.
+
+Docker Compose starts:
+
+1. **Redis:** Shared rate-limit storage.
+2. **API:** Fastify application.
+3. **Nginx:** Reverse proxy that forwards incoming requests to API instances.
+
+Start the containers with two API instances:
 
 ```bash
 docker compose up --build --scale api=2 -d
 ```
 
-Check running containers:
+Check the containers:
 
 ```bash
 docker compose ps
@@ -185,118 +367,92 @@ Send a request through Nginx:
 curl -i http://localhost:3000
 ```
 
-Stop the services:
+View logs:
+
+```bash
+docker compose logs -f
+```
+
+Stop the containers:
 
 ```bash
 docker compose down
 ```
 
-## Fastify Integration
+In this setup, the API containers connect to Redis using the internal Docker service address:
 
-RateGate exposes a common interface for all limiter implementations.
-
-### RateLimiter Interface
-
-```typescript
-export interface RateLimiter {
-    check(key: string): Promise<RateLimiterResult>;
-}
+```text
+redis://redis:6379
 ```
 
-### Example: Redis Fixed Window
-
-```typescript
-import Fastify from "fastify";
-import RateGatePlugin from "./plugins/RateGatePlugin.js";
-import { connectRedis } from "./config/client.js";
-import { RedisFixedWindow } from "./limiters/redis/RedisFixedWindow.js";
-
-const app = Fastify({
-    logger: true,
-    trustProxy: true
-});
-
-const limiter = new RedisFixedWindow(100, 60000);
-
-app.register(RateGatePlugin, {
-    limiter,
-    failurePolicy: "closed",
-    timeoutMs: 2000
-});
-
-app.get("/", async () => ({
-    message: "Hello from RateGate"
-}));
-
-async function start() {
-    await connectRedis();
-    await app.listen({ port: 3000, host: "0.0.0.0" });
-}
-
-start();
-```
-
-The example allows 100 requests per client per 60 seconds.
-
-### Plugin Options
-
-| Option | Description | Default |
-|---|---|---|
-| `limiter` | Rate limiter implementation | Required |
-| `keyFn` | Function used to identify clients | `request.ip` |
-| `failurePolicy` | Behavior when the limiter fails | `closed` |
-| `timeoutMs` | Maximum wait for a limiter operation | `2000` |
-
-### Failure Policies
-
-- `closed`: Reject requests with HTTP 503 when the limiter is unavailable or times out.
-- `open`: Allow requests through when the limiter is unavailable or times out.
-
-### HTTP Responses
-
-| Status | Meaning |
-|---|---|
-| `200` | Request allowed and handled by the route |
-| `429` | Rate limit exceeded |
-| `503` | Rate limiter unavailable under the closed failure policy |
-
-Rate-limited responses include a `Retry-After` header.
+You do not need to start a separate local Redis service when using this Docker Compose setup.
 
 ## Testing
 
-RateGate uses Vitest for testing.
+RateGate uses Vitest and separates tests into three categories.
 
-The test suite is organized into:
+### Unit Tests
 
-- **Unit tests:** Test individual in-memory algorithms and plugin behavior.
-- **Integration tests:** Test Redis-backed implementations.
-- **Contract tests:** Verify that implementations follow the shared rate-limiter contract.
+Test individual in-memory algorithms and Fastify plugin behavior.
 
-Run the full test suite:
+```bash
+npx vitest run tests/unit
+```
+
+### Integration Tests
+
+Test the Redis-backed implementations against a running Redis server.
+
+```bash
+npx vitest run tests/integration
+```
+
+Make sure Redis is running before executing these tests.
+
+### Contract Tests
+
+Verify that the implementations follow the common `RateLimiter` interface and behave consistently.
+
+```bash
+npx vitest run tests/contract
+```
+
+### Run All Tests
 
 ```bash
 npm test
 ```
 
-## Performance Benchmarks
+## Performance Testing
 
-Initial local performance testing was performed using Autocannon with Docker Compose, Nginx, Redis and two API instances.
+RateGate was tested using Autocannon with:
 
-The tests examined different connection counts and both rate-limit rejection and allowed-request paths.
+- Two Fastify API instances
+- Redis as shared storage
+- Nginx as a reverse proxy
+- Different connection counts
+- Both allowed-request and rate-limit rejection paths
 
-See [BENCHMARKS.md](BENCHMARKS.md) for results, observations and limitations.
+The benchmark results and test conditions are documented separately:
+
+[View Benchmark Results](BENCHMARKS.md)
+
+These are local measurements, not production capacity guarantees.
+
+## Design Decisions
+
+| Decision | Reason |
+|---|---|
+| Common `RateLimiter` interface | Makes algorithms interchangeable without changing the Fastify plugin |
+| Redis for shared state | Allows multiple API instances to enforce the same client limit |
+| Lua scripts | Prevents race conditions during multi-step Redis operations |
+| Fastify plugin | Keeps rate-limiting logic separate from application routes |
+| Timeout and failure policies | Prevents requests from waiting indefinitely when the limiter fails |
+| Docker Compose and Nginx | Makes it possible to run and test multiple API instances together |
 
 ## Current Scope
 
-RateGate currently focuses on:
-
-- Multiple rate-limiting algorithms
-- Shared Redis-backed rate-limit state
-- Atomic Redis operations
-- Fastify integration
-- Multi-instance deployment
-- Automated testing and performance measurement
+RateGate implements three rate-limiting algorithms with in-memory and Redis-backed storage, atomic Lua operations, and Fastify integration. It supports distributed rate limiting across multiple API instances using Nginx and Docker Compose, with automated testing and performance benchmarking.
 
 ## License
-
-ISC
+MIT
