@@ -2,6 +2,7 @@ import Fastify from "fastify";
 import RateGatePlugin from "./plugins/RateGatePlugin.js";
 import { connectRedis } from "./config/client.js";
 import { RedisFixedWindow } from "./limiters/redis/RedisFixedWindow.js";
+import {hostname} from "node:os";
 
 const app = Fastify();
 const limiter = new RedisFixedWindow(2, 60000);
@@ -11,7 +12,7 @@ app.register(RateGatePlugin, {   //registered RateGatePlugin
   failurePolicy:"closed",
 });
 
-app.get("/", async () => ({ message: "hello" }));
+app.get("/", async () => ({ message: "hello" , instance: hostname(), }));
 
 async function start(){
   try{
