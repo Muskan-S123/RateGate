@@ -31,24 +31,28 @@ When a client sends a request, the following happens:
 4. The selected rate limiter checks whether the client has exceeded the configured limit.
 5. If allowed, the request continues to the application route. Otherwise, RateGate returns `429 Too Many Requests`.
 
-### Request Flow
+## Architecture
+
+```mermaid
+flowchart LR
+    Client --> Nginx
+    Nginx --> API1[API 1]
+    Nginx --> API2[API 2]
+    API1 --> Redis[(Redis)]
+    API2 --> Redis
+```
+
+## Request flow
 
 ```mermaid
 flowchart TD
-    A[Client Request] --> B[Nginx]
-    B --> C[Fastify API Instance]
-    C --> D[RateGate Plugin]
-    D --> E[Identify Client]
-    E --> F[RateLimiter Interface]
-    F --> G{Selected Implementation}
-    G --> H[In-memory Limiter]
-    G --> I[Redis Limiter]
-    I --> J[Lua Script]
-    H --> K{Request Allowed?}
-    J --> K
-    K -->|Yes| L[Application Route]
-    K -->|No| M[429 Too Many Requests]
-    L --> N[HTTP Response]
+    A[Request] --> B[Identify client]
+    B --> C[Check limiter]
+    C -->|Allowed| D[Route handler → 200]
+    C -->|Over limit| E[429 + Retry-After]
+    C -->|Redis error| F{failurePolicy}
+    F -->|open| D
+    F -->|closed| E
 ```
 
 
