@@ -4,7 +4,11 @@ import { connectRedis } from "./config/client.js";
 import { RedisFixedWindow } from "./limiters/redis/RedisFixedWindow.js";
 import {hostname} from "node:os";
 
-const app = Fastify();
+const app = Fastify({
+    logger:true,
+    trustProxy:true, ///tells fastify to use only forwarded client ip
+});
+
 const limiter = new RedisFixedWindow(2, 60000);
 
 app.register(RateGatePlugin, {   //registered RateGatePlugin
