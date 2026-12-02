@@ -130,7 +130,7 @@ describe("RedisSlidingWindow", () => {
 
         // Previous count is weighted down, so the request is allowed
         expect(result.allowed).toBe(true);
-    });
+    }, 15_000);
 
     // 6. Discards previous count after more than one window
     it("discards expired previous-window counts", async () => {

@@ -6,16 +6,40 @@ interface RateGateOptions {
     limiter: RateLimiter;  //for every algio
     keyFn?: (request: FastifyRequest) => string;  ///can choose the identifier
     failurePolicy?: "open" | "closed";
+    timeoutMs?: number;
+}
+function withTimeout<T>(
+    promise: Promise<T>,
+    timedoutMs: number
+
+
+): Promise<T> {
+    let timeout: ReturnType<typeof setTimeout>;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => {
+            reject(new Error(`Rate Limiter timed out after ${timedoutMs}ms`));
+        }, timedoutMs);
+
+
+    });
+    return Promise.race([promise, timeoutPromise]).finally(() => {
+        clearTimeout(timeout);
+
+    });
 }
 const RateGatePlugin: FastifyPluginAsync<RateGateOptions> = async (app, options) => {
     const keyFn = options.keyFn ?? ((request) => request.ip);
     const failurePolicy = options.failurePolicy ?? "closed";
+    const timeoutMs = options.timeoutMs ?? 2000;
     app.addHook("onRequest", async (request, reply) => {
 
         try {
-            const key=keyFn(request);
-
-            const result = await options.limiter.check(key);
+            const key = keyFn(request);
+            request.log.info({ clientIP: request.ip }, "Detected client IP");
+            const result = await withTimeout(
+                options.limiter.check(key),
+                timeoutMs
+            );
             if (!result.allowed) {
                 reply.header(
                     "Retry-After",
@@ -47,7 +71,7 @@ const RateGatePlugin: FastifyPluginAsync<RateGateOptions> = async (app, options)
 
 
 };
-export default fp(RateGatePlugin,{name:"rategate"});
+export default fp(RateGatePlugin, { name: "rategate" });
 
 
 
